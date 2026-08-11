@@ -1,0 +1,21 @@
+# datasets / weights / build products — never commit these
+datasets/
+runs/
+export/
+toolchain/
+_wheels/
+*.pt
+*.onnx
+*.engine
+*.cache
+*.log
+
+# ultralytics checkout (this repo's scripts are copied INTO it, not the reverse)
+ultralytics/
+.ultralytics_config/
+
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+*.ipynb

@@ -1,0 +1,68 @@
+diff --git a/ultralytics/utils/export/engine.py b/ultralytics/utils/export/engine.py
+index 61a963dd5..0ee12f0d6 100644
+--- a/ultralytics/utils/export/engine.py
++++ b/ultralytics/utils/export/engine.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import types
+ from pathlib import Path
+ 
+@@ -341,9 +342,16 @@ def onnx2engine(
+                 trt.IInt8Calibrator.__init__(self)
+                 self.dataset = dataset
+                 self.data_iter = iter(dataset)
++                # LOCAL: made switchable via TRT_CALIB_ALGO=entropy so both algorithms can be measured
++                # against the same graph. MinMax takes each tensor's raw min/max, so a single outlier
++                # activation stretches the range and strands most of the 256 levels on empty space;
++                # ENTROPY_CALIBRATION_2 instead picks the clipping threshold that minimises KL divergence
++                # against the float distribution, trading a few clipped outliers for resolution where the
++                # data actually is. The calibration cache is keyed by nothing -- delete
++                # `<onnx_stem>.cache` when switching, or the old scales are silently reused.
+                 self.algo = (
+                     trt.CalibrationAlgoType.ENTROPY_CALIBRATION_2  # DLA quantization needs ENTROPY_CALIBRATION_2
+-                    if dla is not None
++                    if dla is not None or os.environ.get("TRT_CALIB_ALGO", "").lower() == "entropy"
+                     else trt.CalibrationAlgoType.MINMAX_CALIBRATION
+                 )
+                 self.batch = dataset.batch_size
+@@ -386,10 +394,27 @@ def onnx2engine(
+         # layer named after its ONNX node) in FP32 via per-layer precision constraints to preserve confidence-score
+         # calibration, mirroring the OpenVINO IgnoredScope
+         # https://github.com/ultralytics/ultralytics/issues/24668
++        #
++        # LOCAL FIX: the bare name match pinned 88 of 88 Sigmoids on yolo26n, not the 1 intended. SiLU is
++        # `x * sigmoid(x)`, so every Conv module's activation exports as a Sigmoid node named ".../act/Sigmoid";
++        # only the detection head's bare `/model.23/Sigmoid` carries confidence scores. Pinning all of them puts
++        # a mandatory FP32 layer (OBEY_PRECISION_CONSTRAINTS below) directly after every convolution, which
++        # leaves TensorRT no contiguous region to quantize: 28/350 layers INT8 and 114 Reformat layers, and an
++        # engine 20% slower than FP32. Excluding "/act/" restores the original intent.
++        # LOCAL: TRT_FP32_LAYERS holds extra comma-separated name substrings to keep in FP32.
++        # Standard PTQ practice exempts the first and last layers: the stem consumes raw pixels
++        # and the head's output convolutions emit box coordinates and class scores, so
++        # quantization error there lands straight on the prediction, while both are cheap
++        # enough that the lost INT8 throughput barely registers.
++        extra = [s.strip().lower() for s in os.environ.get("TRT_FP32_LAYERS", "").split(",") if s.strip()]
+         count = 0
+         for i in range(network.num_layers):
+             layer = network.get_layer(i)
+-            if layer.type == trt.LayerType.ACTIVATION and "sigmoid" in layer.name.lower():
++            name = layer.name.lower()
++            is_score_sigmoid = (
++                layer.type == trt.LayerType.ACTIVATION and "sigmoid" in name and "/act/" not in name
++            )
++            if is_score_sigmoid or any(s in name for s in extra):
+                 layer.precision = trt.float32
+                 for j in range(layer.num_outputs):
+                     layer.set_output_type(j, trt.float32)
+@@ -401,7 +426,7 @@ def onnx2engine(
+                 else trt.BuilderFlag.STRICT_TYPES
+             )
+             config.set_flag(flag)  # OBEY_PRECISION_CONSTRAINTS replaced STRICT_TYPES in TensorRT 8.2
+-            LOGGER.info(f"{prefix} keeping {count} Sigmoid layers in FP32 for INT8 accuracy")
++            LOGGER.info(f"{prefix} keeping {count} layers in FP32 for INT8 accuracy")
+ 
+     elif use_fp16 and not is_trt11:
+         config.set_flag(trt.BuilderFlag.FP16)
